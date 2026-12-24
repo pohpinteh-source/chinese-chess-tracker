@@ -1,7 +1,9 @@
 <!DOCTYPE html>
 <html>
 <head>
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chess Tracker</title>
 
 <style>
 body{font-family:Arial;background:#f2f2f2;padding:10px;}
@@ -26,6 +28,7 @@ input,select{
   margin-top:5px;
   border-radius:8px;
   border:1px solid #ccc;
+  box-sizing:border-box;
 }
 
 .title{
@@ -40,112 +43,291 @@ input,select{
   font-size:28px;
   color:#dc2626;
 }
+
+.tableScroll{overflow-x:auto;}
+
+#cloudStatus{
+  margin-top:10px;
+  font-size:13px;
+  color:#555;
+  white-space:pre-wrap;
+}
 </style>
 
 <script>
 
-const API_URL = "https://script.google.com/macros/s/AKfycbzj9DwhtGDf_4-xbXizcnqkM9RLaBAcfnRzYptf--xxNziIMZgXtxumaQ2Kqj34aDW5/exec";
-
-function loadFromCloud(){
-
-  fetch(API_URL)
-.then(res=>res.json())
-.then(data=>{
-
-  // ✅ LOAD GAME RECORDS
-  records = [];
-
-  for(let i=1;i<data.game.length;i++){
-    let r = data.game[i];
-
-    records.push({
-      competition:r[0],
-      date:r[1],
-      game:Number(r[2]),
-      opponent:r[3],
-      result:r[4],
-      totalPlayers:Number(r[5])
-    });
-  }
-
-  // ✅ LOAD FINAL RESULTS
-  finalResults = {};
-
-  for(let i=1;i<data.final.length;i++){
-    let r = data.final[i];
-
-    let key = r[0] + "_" + r[1];
-
-    finalResults[key] = {
-      competition:r[0],
-      date:r[1],
-      points:Number(r[2]),
-      rank:r[3],
-      players:r[4]
-    };
-  }
-
-  saveLocal();
-  update();
-
-
-
-    alert("Data refreshed ✅");
-  });
-}
-
-function saveFinalToCloud(){
-
-  let comp=competitionName.value.trim();
-  let date=competitionDate.value;
-
-  let list = records.filter(r =>
-    r.competition===comp && r.date===date
-  );
-
-  let pts=0;
-  list.forEach(r=>{
-    if(r.result==="win") pts++;
-    if(r.result==="draw") pts+=0.5;
-  });
-
-  let rank=document.getElementById("rank").value;
-  let players=document.getElementById("players").value;
-
-  if(!rank||!players){
-    alert("Fill rank & players");
-    return;
-  }
-
-  fetch(API_URL,{
-    method:"POST",
-
-body:JSON.stringify({
-  competition:comp,
-  date,
-  game,
-  opponent,
-  result,
-  totalPlayers,
-  type:"game"
-})
-
-  })
-  .then(res=>res.text())
-  .then(()=>alert("Final result saved to cloud ✅"));
-}
+const API_URL =
+"https://script.google.com/macros/s/AKfycbzj9DwhtGDf_4-xbXizcnqkM9RLaBAcfnRzYptf--xxNziIMZgXtxumaQ2Kqj34aDW5/exec";
 
 let records = JSON.parse(localStorage.getItem("records")) || [];
 let finalResults = JSON.parse(localStorage.getItem("finalResults")) || {};
 let selectedIndex=-1;
 let selectedFinalKey=null;
+let lastSavedGameNumber=null;
+let cloudBusy=false;
+let pendingChanges=0;
 
-// ✅ NEW: track last saved game number
-let lastSavedGameNumber = null;
+function el(id){
+  return document.getElementById(id);
+}
+
+function setCloudStatus(message){
+  const status=el("cloudStatus");
+  if(status) status.innerText=message;
+}
 
 function saveLocal(){
-  localStorage.setItem("records", JSON.stringify(records));
-  localStorage.setItem("finalResults", JSON.stringify(finalResults));
+  localStorage.setItem("records",JSON.stringify(records));
+  localStorage.setItem("finalResults",JSON.stringify(finalResults));
+}
+
+function gamePayload(r){
+  return {
+    type:"game",
+    competition:r.competition,
+    date:r.date,
+    game:Number(r.game),
+    opponent:r.opponent,
+    result:r.result,
+    totalPlayers:Number(r.totalPlayers)||0
+  };
+}
+
+function finalPayload(r){
+  return {
+    type:"final",
+    competition:r.competition,
+    date:r.date,
+    points:Number(r.points)||0,
+    rank:r.rank,
+    totalPlayersFinal:r.players
+  };
+}
+
+/* CLOUD SAVE WITH SUCCESS CONFIRMATION */
+async function postCloud(payload){
+  pendingChanges++;
+  setCloudStatus("Saving to cloud...");
+
+  try{
+    await fetch(API_URL,{
+      method:"POST",
+      mode:"no-cors",
+      headers:{
+        "Content-Type":"text/plain;charset=utf-8"
+      },
+      body:JSON.stringify(payload)
+    });
+
+    const verified=await verifyCloudChange(payload);
+
+    if(verified){
+      setCloudStatus("Cloud save verified.");
+
+      // NEW: SUCCESS POPUP
+      if(payload.action==="delete"){
+        alert("Record successfully deleted from Google Sheet!");
+      }else if(payload.action==="edit"){
+        alert("Record successfully updated in Google Sheet!");
+      }else if(payload.type==="game"){
+        alert("Game result successfully saved to Google Sheet!");
+      }else if(payload.type==="final"){
+        alert("Final result successfully saved to Google Sheet!");
+      }
+
+    }else{
+      setCloudStatus(
+        "Saved locally. Cloud update not confirmed."
+      );
+
+      alert(
+        "Result saved locally, but Google Sheet save could not be confirmed.\n\nPlease check Google Sheet before trying again."
+      );
+    }
+
+  }catch(error){
+    console.error(error);
+
+    setCloudStatus(
+      "Saved locally. Cloud connection failed: "+error.message
+    );
+
+    alert(
+      "Result saved locally, but cloud connection failed."
+    );
+
+  }finally{
+    pendingChanges--;
+  }
+}
+
+async function getCloudData(){
+  const response=await fetch(API_URL+"?t="+Date.now(),{
+    method:"GET",
+    cache:"no-store",
+    redirect:"follow"
+  });
+
+  if(!response.ok){
+    throw new Error("Cloud HTTP "+response.status);
+  }
+
+  const data=await response.json();
+
+  if(data.success===false){
+    throw new Error(data.error||"Cloud error");
+  }
+
+  if(!Array.isArray(data.game)||!Array.isArray(data.final)){
+    throw new Error("Unexpected cloud data format");
+  }
+
+  return data;
+}
+
+function sameText(a,b){
+  return String(a??"").trim()===String(b??"").trim();
+}
+
+function findCloudGame(rows,r){
+  return rows.slice(1).find(row=>
+    sameText(row[0],r.competition) &&
+    sameText(row[1],r.date) &&
+    Number(row[2])===Number(r.game) &&
+    sameText(row[3],r.opponent)
+  );
+}
+
+function findCloudFinal(rows,r){
+  return rows.slice(1).find(row=>
+    sameText(row[0],r.competition) &&
+    sameText(row[1],r.date)
+  );
+}
+
+async function verifyCloudChange(payload){
+  for(let attempt=0;attempt<3;attempt++){
+    await new Promise(resolve=>setTimeout(resolve,900));
+
+    try{
+      const data=await getCloudData();
+
+      if(payload.type==="game"){
+        const row=findCloudGame(data.game,payload);
+
+        if(payload.action==="delete"){
+          if(!row) return true;
+        }else if(row &&
+          sameText(row[4],payload.result) &&
+          Number(row[5])===Number(payload.totalPlayers)){
+          return true;
+        }
+
+      }else{
+        const row=findCloudFinal(data.final,payload);
+
+        if(payload.action==="delete"){
+          if(!row) return true;
+        }else if(row &&
+          Number(row[2])===Number(payload.points) &&
+          sameText(row[3],payload.rank) &&
+          Number(row[4])===Number(payload.totalPlayersFinal)){
+          return true;
+        }
+      }
+
+    }catch(error){
+      console.warn("Verification attempt failed",error);
+    }
+  }
+
+  return false;
+}
+
+async function loadFromCloud(silent=false){
+
+  if(pendingChanges>0){
+    setCloudStatus("Please wait until cloud saving finishes.");
+    return;
+  }
+
+  if(cloudBusy) return;
+
+  cloudBusy=true;
+  setCloudStatus("Refreshing cloud data...");
+
+  try{
+    const data=await getCloudData();
+
+    const newRecords=[];
+
+    for(let i=1;i<data.game.length;i++){
+      const r=data.game[i];
+
+      if(!r[0]||!r[1]) continue;
+
+      newRecords.push({
+        competition:String(r[0]),
+        date:String(r[1]),
+        game:Number(r[2]),
+        opponent:String(r[3]),
+        result:String(r[4]).toLowerCase(),
+        totalPlayers:Number(r[5])||0
+      });
+    }
+
+    const newFinalResults={};
+
+    for(let i=1;i<data.final.length;i++){
+      const r=data.final[i];
+
+      if(!r[0]||!r[1]) continue;
+
+      const key=String(r[0])+"_"+String(r[1]);
+
+      newFinalResults[key]={
+        competition:String(r[0]),
+        date:String(r[1]),
+        points:Number(r[2])||0,
+        rank:r[3],
+        players:r[4]
+      };
+    }
+
+    records=newRecords;
+    finalResults=newFinalResults;
+
+    selectedIndex=-1;
+    selectedFinalKey=null;
+
+    saveLocal();
+    update();
+
+    setCloudStatus(
+      "Cloud refreshed: "+
+      records.length+" games, "+
+      Object.keys(finalResults).length+
+      " final results."
+    );
+
+    if(!silent){
+      alert("Data refreshed successfully");
+    }
+
+  }catch(error){
+    console.error(error);
+
+    setCloudStatus(
+      "Refresh failed. Existing local data kept. "+error.message
+    );
+
+    if(!silent){
+      alert("Cloud refresh failed. Local data was not deleted.");
+    }
+
+  }finally{
+    cloudBusy=false;
+  }
 }
 
 function newGame(){
@@ -175,74 +357,118 @@ function saveGame(){
     return;
   }
 
-  if(lastSavedGameNumber !== null && game === lastSavedGameNumber){
-    let confirmSave = confirm("⚠️ Game number is same as previous ("+game+").\nYou might have forgotten to change it.\n\nPress OK to continue or Cancel to change it.");
+  if(lastSavedGameNumber!==null &&
+     game===lastSavedGameNumber){
+
+    let confirmSave=confirm(
+      "Game number is same as previous ("+game+").\n"+
+      "You might have forgotten to change it.\n\n"+
+      "Press OK to continue or Cancel to change it."
+    );
+
     if(!confirmSave) return;
   }
 
-  let dup=records.find(r =>
+  let dup=records.find(r=>
     r.competition===comp &&
     r.game===game &&
     r.opponent===opp
   );
 
   if(dup){
-    alert("Duplicate ❌");
+    alert("Duplicate");
     return;
   }
 
-  records.push({
+  const record={
     competition:comp,
     date,
     game,
     opponent:opp,
     result:resultSelect.value,
     totalPlayers:Number(totalPlayers.value)||0
-  });
+  };
 
-  // ✅ AUTO SAVE TO CLOUD (GAME)
-  fetch(API_URL,{
-    method:"POST",
-    body:JSON.stringify({
-      competition:comp,
-      date,
-      game,
-      opponent:opp,
-      result:resultSelect.value,
-      totalPlayers:Number(totalPlayers.value)||0,
-      type:"game"
-    })
-  });
+  records.push(record);
 
-  lastSavedGameNumber = game;
+  lastSavedGameNumber=game;
 
   saveLocal();
   update();
+
+  postCloud(gamePayload(record));
 }
 
 function editRecord(i){
 
   let r=records[i];
+  const oldRecord={...r};
 
-  let comp=prompt("Competition",r.competition); if(!comp)return;
-  let date=prompt("Date",r.date); if(!date)return;
-  let game=prompt("Game",r.game); if(!game)return;
-  let opp=prompt("Opponent",r.opponent); if(!opp)return;
-  let res=prompt("Result",r.result); if(!res)return;
-  let players=prompt("Players",r.totalPlayers); if(!players)return;
+  let comp=prompt("Competition",r.competition);
+  if(!comp)return;
 
-  records[i]={competition:comp,date,game:Number(game),opponent:opp,result:res,totalPlayers:Number(players)||0};
+  let date=prompt("Date",r.date);
+  if(!date)return;
+
+  let game=prompt("Game",r.game);
+  if(!game)return;
+
+  let opp=prompt("Opponent",r.opponent);
+  if(!opp)return;
+
+  let res=prompt("Result",r.result);
+  if(!res)return;
+
+  let players=prompt("Players",r.totalPlayers);
+  if(players===null||players==="")return;
+
+  res=res.trim().toLowerCase();
+
+  if(!["win","draw","lose"].includes(res)){
+    alert("Result must be Win, Draw or Lose");
+    return;
+  }
+
+  const updated={
+    competition:comp,
+    date,
+    game:Number(game),
+    opponent:opp,
+    result:res,
+    totalPlayers:Number(players)||0
+  };
+
+  records[i]=updated;
 
   saveLocal();
   update();
+
+  postCloud({
+    ...gamePayload(updated),
+    action:"edit",
+    oldRecord:gamePayload(oldRecord)
+  });
 }
 
 function deleteSelected(){
-  if(selectedIndex<0){alert("Select row");return;}
+
+  if(selectedIndex<0){
+    alert("Select row");
+    return;
+  }
+
+  const deleted={...records[selectedIndex]};
+
   records.splice(selectedIndex,1);
   selectedIndex=-1;
+
   saveLocal();
   update();
+
+  postCloud({
+    ...gamePayload(deleted),
+    action:"delete"
+  });
 }
 
 function selectRow(i){
@@ -256,29 +482,47 @@ function selectFinal(key){
 }
 
 function deleteFinalSelected(){
+
   if(!selectedFinalKey){
     alert("Select final row");
     return;
   }
+
+  const deleted={...finalResults[selectedFinalKey]};
+
   delete finalResults[selectedFinalKey];
   selectedFinalKey=null;
+
   saveLocal();
   update();
+
+  postCloud({
+    ...finalPayload(deleted),
+    action:"delete"
+  });
 }
 
 function editFinal(key){
 
   let r=finalResults[key];
+  const oldRecord={...r};
 
-  let comp=prompt("Competition",r.competition); if(!comp)return;
-  let date=prompt("Date",r.date); if(!date)return;
-  let pts=prompt("Points",r.points); if(!pts)return;
-  let rank=prompt("Rank",r.rank); if(!rank)return;
-  let players=prompt("Players",r.players); if(!players)return;
+  let comp=prompt("Competition",r.competition);
+  if(!comp)return;
 
-  delete finalResults[key];
+  let date=prompt("Date",r.date);
+  if(!date)return;
 
-  finalResults[comp+"_"+date]={
+  let pts=prompt("Points",r.points);
+  if(pts===null||pts==="")return;
+
+  let rank=prompt("Rank",r.rank);
+  if(!rank)return;
+
+  let players=prompt("Players",r.players);
+  if(!players)return;
+
+  const updated={
     competition:comp,
     date,
     points:Number(pts),
@@ -286,8 +530,20 @@ function editFinal(key){
     players
   };
 
+  delete finalResults[key];
+
+  finalResults[comp+"_"+date]=updated;
+
+  selectedFinalKey=null;
+
   saveLocal();
   update();
+
+  postCloud({
+    ...finalPayload(updated),
+    action:"edit",
+    oldRecord:finalPayload(oldRecord)
+  });
 }
 
 function saveFinal(){
@@ -300,44 +556,40 @@ function saveFinal(){
     return;
   }
 
-  let list=records.filter(r=>r.competition===comp && r.date===date);
+  let list=records.filter(r=>
+    r.competition===comp &&
+    r.date===date
+  );
 
   let pts=0;
+
   list.forEach(r=>{
     if(r.result==="win") pts++;
     if(r.result==="draw") pts+=0.5;
   });
 
-  let rank=document.getElementById("rank").value;
-  let players=document.getElementById("players").value;
+  let rank=el("rank").value;
+  let players=el("players").value;
 
   if(!rank||!players){
     alert("Fill rank & players");
     return;
   }
 
-  finalResults[comp+"_"+date]={
+  const result={
     competition:comp,
     date,
     points:pts,
     rank,
     players
   };
-// ✅ SAVE FINAL TO CLOUD (AUTO)
-  fetch(API_URL,{
-    method:"POST",
-    body:JSON.stringify({
-      competition:comp,
-      date,
-      points:pts,
-      rank,
-      totalPlayersFinal:players,
-      type:"final"
-    })
-  });
+
+  finalResults[comp+"_"+date]=result;
 
   saveLocal();
   update();
+
+  postCloud(finalPayload(result));
 }
 
 function updateSummary(){
@@ -361,35 +613,36 @@ function predict(){
     return;
   }
 
-  let totalAll = records.length;
-  let winAll = records.filter(r=>r.result==="win").length;
-  let drawAll = records.filter(r=>r.result==="draw").length;
+  let totalAll=records.length;
+  let winAll=records.filter(r=>r.result==="win").length;
+  let drawAll=records.filter(r=>r.result==="draw").length;
 
-  let wrAll = (winAll + drawAll*0.5) / totalAll;
+  let wrAll=(winAll+drawAll*0.5)/totalAll;
 
-  let comp = competitionName.value.trim();
-  let date = competitionDate.value;
+  let comp=competitionName.value.trim();
+  let date=competitionDate.value;
 
-  let list = records.filter(r =>
-    r.competition===comp && r.date===date
+  let list=records.filter(r=>
+    r.competition===comp &&
+    r.date===date
   );
 
-  let totalComp = list.length;
-  let winComp = list.filter(r=>r.result==="win").length;
-  let drawComp = list.filter(r=>r.result==="draw").length;
+  let totalComp=list.length;
+  let winComp=list.filter(r=>r.result==="win").length;
+  let drawComp=list.filter(r=>r.result==="draw").length;
 
-  let wrComp = totalComp
-    ? (winComp + drawComp*0.5) / totalComp
-    : 0;
+  let wrComp=totalComp
+    ?(winComp+drawComp*0.5)/totalComp
+    :0;
 
-  let players = Number(totalPlayers.value) || 30;
+  let players=Number(totalPlayers.value)||30;
 
-  let base = (1 - wrComp) * players;
+  let base=(1-wrComp)*players;
 
-  let low = Math.max(1, Math.round(base*0.85));
-  let high = Math.max(1, Math.round(base*1.15));
+  let low=Math.max(1,Math.round(base*0.85));
+  let high=Math.max(1,Math.round(base*1.15));
 
-  prediction.innerText =
+  prediction.innerText=
 `Win% Overall: ${(wrAll*100).toFixed(1)}%
 Win% This Competition: ${(wrComp*100).toFixed(1)}%
 Rank Estimate: ${low} - ${high}`;
@@ -397,20 +650,21 @@ Rank Estimate: ${low} - ${high}`;
 
 function analysis(){
 
-  let name = analysisName.value;
-  let list = records.filter(r=>r.opponent===name);
+  let name=analysisName.value;
+
+  let list=records.filter(r=>r.opponent===name);
 
   if(!list.length){
     analysisResult.innerHTML="";
     return;
   }
 
-  let total = list.length;
-  let win = list.filter(r=>r.result==="win").length;
-  let draw = list.filter(r=>r.result==="draw").length;
-  let lose = list.filter(r=>r.result==="lose").length;
+  let total=list.length;
+  let win=list.filter(r=>r.result==="win").length;
+  let draw=list.filter(r=>r.result==="draw").length;
+  let lose=list.filter(r=>r.result==="lose").length;
 
-  analysisResult.innerHTML =
+  analysisResult.innerHTML=
 `<b>Name: ${name}</b><br><br>
 Game Play: ${total}<br>
 <span class="green">Win: ${win} | ${(win/total*100).toFixed(1)}%</span><br>
@@ -430,11 +684,13 @@ function updateFinalResult(){
 
   let html="";
 
-  let list = records.filter(r =>
-    r.competition===comp && r.date===date
+  let list=records.filter(r=>
+    r.competition===comp &&
+    r.date===date
   );
 
   let pts=0;
+
   list.forEach(r=>{
     if(r.result==="win") pts++;
     if(r.result==="draw") pts+=0.5;
@@ -442,9 +698,9 @@ function updateFinalResult(){
 
   html+=`
 <h4>Add / Update Final Result</h4>
-Competition: ${comp || ""}<br>
-Date: ${date || ""}<br>
-Points: ${comp && date ? pts : ""}<br><br>
+Competition: ${comp||""}<br>
+Date: ${date||""}<br>
+Points: ${comp&&date?pts:""}<br><br>
 
 Rank:<input id="rank"><br>
 Players:<input id="players"><br>
@@ -460,6 +716,7 @@ Players:<input id="players"><br>
 <h4>Final Results</h4>
 <button class="red" onclick="deleteFinalSelected()">Delete Selected</button>
 
+<div class="tableScroll">
 <table>
 <tr>
 <th>Competition</th>
@@ -473,44 +730,58 @@ Players:<input id="players"><br>
     keys.forEach(k=>{
       let r=finalResults[k];
 
+      const encodedKey=encodeURIComponent(k);
+
       html+=`
-<tr onclick="selectFinal('${k}')" class="${selectedFinalKey===k?'selected':''}">
+<tr onclick="selectFinal(decodeURIComponent('${encodedKey}'))"
+class="${selectedFinalKey===k?'selected':''}">
 <td>${r.competition}</td>
 <td>${r.date}</td>
 <td>${r.points}</td>
 <td>${r.rank}</td>
 <td>${r.players}</td>
-<td><button onclick="event.stopPropagation();editFinal('${k}')">Edit</button></td>
+<td>
+<button onclick="event.stopPropagation();editFinal(decodeURIComponent('${encodedKey}'))">
+Edit
+</button>
+</td>
 </tr>`;
     });
 
-    html+="</table>";
+    html+="</table></div>";
   }
 
   finalResult.innerHTML=html;
 }
 
 function update(){
+
   updateSummary();
   predict();
   updateFinalResult();
 
   let html="";
+
   records.forEach((r,i)=>{
 
-    let color =
+    let color=
       r.result==="win"?"green":
       r.result==="draw"?"orange":"redText";
 
     html+=`
-<tr onclick="selectRow(${i})" class="${selectedIndex===i?'selected':''}">
+<tr onclick="selectRow(${i})"
+class="${selectedIndex===i?'selected':''}">
 <td>${r.competition}</td>
 <td>${r.date}</td>
 <td>${r.game}</td>
 <td>${r.opponent}</td>
 <td class="${color}">${r.result}</td>
 <td>${r.totalPlayers}</td>
-<td><button onclick="event.stopPropagation();editRecord(${i})">Edit</button></td>
+<td>
+<button onclick="event.stopPropagation();editRecord(${i})">
+Edit
+</button>
+</td>
 </tr>`;
   });
 
@@ -523,47 +794,9 @@ window.onload=()=>{
     gameNumber.innerHTML+=`<option>${i}</option>`;
   }
 
-  // ✅ AUTO LOAD FROM CLOUD
- fetch(API_URL)
-.then(res=>res.json())
-.then(data=>{
-
-  // ✅ LOAD GAME RECORDS
-  records=[];
-
-  for(let i=1;i<data.game.length;i++){
-    let r=data.game[i];
-
-    records.push({
-      competition:r[0],
-      date:r[1],
-      game:Number(r[2]),
-      opponent:r[3],
-      result:r[4],
-      totalPlayers:Number(r[5])
-    });
-  }
-
-  // ✅ LOAD FINAL RESULTS
-  finalResults={};
-
-  for(let i=1;i<data.final.length;i++){
-    let r=data.final[i];
-
-    let key = r[0] + "_" + r[1];
-
-    finalResults[key] = {
-      competition:r[0],
-      date:r[1],
-      points:Number(r[2]),
-      rank:r[3],
-      players:r[4]
-    };
-  }
-
-  saveLocal();
   update();
-});
+
+  loadFromCloud(true);
 };
 
 </script>
@@ -573,8 +806,7 @@ window.onload=()=>{
 <body>
 
 <div class="title">
- 
-  <div>Chinese Chess Tracker</div>
+  <div>Chess Tracker</div>
 </div>
 
 <div class="card">
@@ -583,6 +815,7 @@ window.onload=()=>{
 </div>
 
 <div class="card">
+
 <input id="competitionName" placeholder="Competition">
 <input id="competitionDate" type="date">
 <input id="totalPlayers" placeholder="Players">
@@ -598,7 +831,11 @@ window.onload=()=>{
 
 <button class="primary" onclick="saveGame()">Save Result</button>
 <button class="red" onclick="newGame()">New Game</button>
+
 <button onclick="loadFromCloud()">Refresh Data</button>
+
+<div id="cloudStatus" aria-live="polite"></div>
+
 </div>
 
 <div class="card">
@@ -608,8 +845,13 @@ window.onload=()=>{
 
 <div class="card">
 <h3>Opponent Analysis</h3>
-<input id="analysisName" oninput="analysis()" placeholder="Name">
+
+<input id="analysisName"
+oninput="analysis()"
+placeholder="Name">
+
 <button class="yellow" onclick="clearAnalysis()">Clear</button>
+
 <p id="analysisResult"></p>
 </div>
 
@@ -620,16 +862,26 @@ window.onload=()=>{
 
 <div class="card">
 <h3>Game Record</h3>
+
 <button class="red" onclick="deleteSelected()">Delete Selected</button>
 
+<div class="tableScroll">
 <table>
 <thead>
 <tr>
-<th>Competition</th><th>Date</th><th>Game</th><th>Opponent</th><th>Result</th><th>Players</th><th>Edit</th>
+<th>Competition</th>
+<th>Date</th>
+<th>Game</th>
+<th>Opponent</th>
+<th>Result</th>
+<th>Players</th>
+<th>Edit</th>
 </tr>
 </thead>
+
 <tbody id="gameTable"></tbody>
 </table>
+</div>
 
 </div>
 
